@@ -14,8 +14,13 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 // MODEL CONFIGURATION
 // ============================================
 
+// Vertex AI express-mode key (starts with "AQ."). When set, calls go to Vertex
+// instead of the Generative Language API. This key only serves these models.
+const VERTEX_API_KEY = process.env.VERTEX_API_KEY || '';
+const VERTEX_MODELS = ['gemini-3-flash-preview', 'gemini-3.5-flash'];
+
 // List of models to cycle through when rate limits are hit
-const GEMINI_MODELS = [
+const GEMINI_MODELS = VERTEX_API_KEY ? VERTEX_MODELS : [
     'gemini-2.0-flash',
     'gemini-2.5-flash',
     'gemini-2.5-flash-lite',
@@ -97,7 +102,7 @@ function markModelExhausted(model: string): void {
  */
 function isRateLimitError(error: any): boolean {
     const errorMessage = error?.message || error?.toString() || '';
-    return errorMessage.includes('429') || 
+    return error?.status === 429 || errorMessage.includes('429') || 
            errorMessage.includes('Too Many Requests') || 
            errorMessage.includes('Resource exhausted') ||
            errorMessage.includes('RESOURCE_EXHAUSTED');
@@ -135,13 +140,37 @@ export async function generateWithFallback(
         try {
             logger.ai('Attempting generation', { model: modelName, attempt: attempts + 1 });
             
-            const model = genAI.getGenerativeModel({
-                model: modelName,
-                generationConfig: config
-            });
-            
-            const result = await model.generateContent(prompt);
-            const text = result.response.text().trim();
+            let text: string;
+            if (VERTEX_API_KEY) {
+                const res = await fetch(
+                    `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${modelName}:generateContent?key=${VERTEX_API_KEY}`,
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                            generationConfig: config,
+                        }),
+                    }
+                );
+                const data: any = await res.json();
+                if (!res.ok) {
+                    const err: any = new Error(data?.error?.message || `Vertex error ${res.status}`);
+                    err.status = res.status;
+                    throw err;
+                }
+                text = (data.candidates?.[0]?.content?.parts || [])
+                    .map((p: any) => p.text || '')
+                    .join('')
+                    .trim();
+            } else {
+                const model = genAI.getGenerativeModel({
+                    model: modelName,
+                    generationConfig: config
+                });
+                const result = await model.generateContent(prompt);
+                text = result.response.text().trim();
+            }
             
             logger.ai('Generation successful', { model: modelName });
             return text;
